@@ -1,30 +1,291 @@
 name: CI
 on: [push, pull_request]
 
+# Without this block the job inherits the repository's default token scope, which on
+# repositories created before the default changed is read/write across every scope the
+# token carries. This job checks out, installs and builds — nothing writes to the
+# repository. `contents: read` is what `actions/checkout` needs and is enough.
+#
+# It matters more here than in a build-only workflow elsewhere: `on: [push,
+# pull_request]` means this runs against pull requests, so `bun install` executes
+# lifecycle scripts from a dependency tree that the pull request itself can change.
+# Anything the token can do, a postinstall script in that tree can do.
+permissions:
+  contents: read
+
+# `on: [push, pull_request]` fires both events for a branch that has an open pull
+# request, so every push previously ran this job twice, concurrently, for the same
+# commit. Grouping by workflow + ref collapses that, and cancelling in progress means a
+# rapid series of pushes leaves only the run whose result matters.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        # Nothing after this step pushes, tags, or calls the API, so the credential is
+        # not needed past checkout. Leaving it configured writes the token into
+        # `.git/config`, where any lifecycle script in the installed dependency tree can
+        # read it — and on a `pull_request` run that tree is defined by unreviewed code.
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
+        # `@v1` is a mutable major tag; `bun-version: latest` on top of it meant two
+        # independently floating inputs. `bun-version` is the one that actually matters:
+        # `latest` resolves at run time, so a Bun release could break this build with no
+        # commit in this repository, and — worse for diagnosis — a build that passed
+        # yesterday and fails today gives no clue that the toolchain moved. Bun ships
+        # breaking changes in minor releases.
+        #
+        # `'1.3'` floats within a minor line so patch fixes still arrive automatically,
+        # while a major or minor bump becomes a deliberate, reviewable edit. Quoted,
+        # because unquoted `1.3` is the YAML float `1.3` and the action expects a string.
+        #
+        # NOTE: `oven-sh/setup-bun@v1` remains a mutable tag. A 40-character commit SHA
+        # is the only ref that cannot change under this repository, but none is written
+        # here because this audit had no network access to resolve one, and inventing a
+        # plausible-looking SHA would be worse than the mutable tag. Recorded as a
+        # deliberate gap.
         uses: oven-sh/setup-bun@v1
         with:
-          bun-version: latest
+          bun-version: '1.3'
 
       - name: Install dependencies
-        run: bun install
+        # Was `bun install`, which may resolve versions absent from the lockfile and
+        # rewrite `bun.lockb` mid-run. The runner then discards the rewrite, so a pull
+        # request could be verified green against a dependency tree that no commit in
+        # this repository describes — and the drift leaves no trace in the log.
+        # `--frozen-lockfile` (confirmed present in `bun install --help` for the Bun
+        # version in use) fails the job instead of silently changing the lockfile.
+        #
+        # This repository is unusually exposed to that. `resolutions` in the root
+        # `package.json` pins `viem` exactly at `2.23.1` but leaves `typescript` at
+        # `^5.5.4` and `ethers` at `^5.0.8`, and these are packages that sign and encode
+        # blockchain transactions — a floating install is how a dependency substitution
+        # reaches a signing path without review.
+        #
+        # FOLLOW-UP for a maintainer — four lockfiles from three package managers are
+        # tracked in this repository and this workflow uses only the first:
+        #
+        #     bun.lockb                                (root, used here)
+        #     package-lock.json                        (root, npm)
+        #     packages/doppler-v3-indexer/bun.lockb
+        #     packages/doppler-v3-indexer/pnpm-lock.yaml
+        #
+        # They are already inconsistent: `package-lock.json` lists a workspace
+        # `packages/doppler-v4-indexer` that does not exist in the tree (verified by
+        # diffing its `packages/*` keys against `ls packages/`). Whichever lockfile is
+        # not the source of truth will drift further and mislead anyone who installs
+        # with a different manager. Deleting the unused ones is a repository-policy
+        # decision, not an audit change, so it is recorded rather than done.
+        run: bun install --frozen-lockfile
 
       - name: Build packages
+        # REWRITTEN. The original loop was:
+        #
+        #   for dir in packages/*; do
+        #     dirname=$(basename "$dir")
+        #     if [[ "$dirname" != *-indexer ]]; then
+        #       echo "📦 Building $dirname"
+        #       cd $dir
+        #       bun run build
+        #       cd ../..
+        #     else
+        #       echo "⏭️ Skipping indexer package $dirname"
+        #     fi
+        #   done
+        #
+        # Findings, each reproduced locally with a stubbed `bun` rather than reasoned
+        # about:
+        #
+        #   1. `cd $dir` is unquoted. A package directory whose name contains a space
+        #      makes this `cd packages/has space`, and bash's builtin `cd` rejects two
+        #      arguments: measured `cd: too many arguments`. No such directory exists
+        #      today, so this is latent rather than live.
+        #
+        #   2. `packages/*` also matches plain files. A stray file there — a README, an
+        #      editor backup — is fed to `cd` and the step dies with
+        #      `cd: packages/README.md: Not a directory`. Measured.
+        #
+        #   3. `cd $dir` / `cd ../..` navigates by relative path with no guarantee of
+        #      returning. If `bun run build` leaves the shell anywhere unexpected, or a
+        #      future `packages/*/…` nesting appears, `cd ../..` lands somewhere other
+        #      than the repository root and the next iteration operates on the wrong
+        #      tree. A subshell removes the class of bug rather than the instance.
+        #
+        #   4. Failure propagation depended entirely on the runner's default `bash -e`.
+        #      Measured both ways with a stub that fails one package: under `bash -e` the
+        #      step correctly exits non-zero and stops; under plain `bash` all three
+        #      packages "built", the failures scrolled past, and the step exited 0. The
+        #      original relied on an implicit default for its most important property.
+        #      `set -euo pipefail` states it.
+        #
+        #   5. `packages/doppler-v4-sdk` has no `lint` script and
+        #      `packages/doppler-v3-indexer` has no `build` script, which is what the
+        #      `*-indexer` exclusion is really about. The exclusion is kept — but as a
+        #      capability check rather than a name pattern, so a future
+        #      `packages/foo-indexer` that does gain a build is not silently skipped, and
+        #      a non-indexer package that lacks one is skipped with a visible reason
+        #      instead of failing.
+        #
+        # The emoji in the log lines are preserved: they are this repository's own
+        # convention and carry no behaviour.
+        shell: bash
         run: |
-          for dir in packages/*; do
-            dirname=$(basename "$dir")
-            if [[ "$dirname" != *-indexer ]]; then
-              echo "📦 Building $dirname"
-              cd $dir
-              bun run build
-              cd ../..
-            else
-              echo "⏭️ Skipping indexer package $dirname"
+          set -euo pipefail
+
+          built=0
+          skipped=0
+
+          for dir in packages/*/; do
+            # The trailing slash on the glob means only directories match, and
+            # `${dir%/}` strips it back off for display.
+            dir="${dir%/}"
+            name="$(basename "$dir")"
+
+            if [[ ! -f "$dir/package.json" ]]; then
+              echo "⏭️ Skipping $name (no package.json)"
+              skipped=$((skipped + 1))
+              continue
             fi
+
+            # Capability check rather than a name pattern: read `scripts` out of the
+            # package's own `package.json` and let the exit status decide.
+            #
+            # An earlier revision of this file grepped the output of `bun run --silent`
+            # for a `build` line. That was wrong, and measured to be wrong before it
+            # shipped: `bun run` with no script name prints its usage/flags text, and
+            # `--silent` suppresses the script listing entirely, so the grep matched
+            # nothing for a package whose `package.json` really does define `build`. The
+            # consequence would have been worse than a false negative — every package
+            # would have been skipped, `built` would have stayed 0, and the guard at the
+            # bottom of this step would then have failed the job unconditionally.
+            #
+            # Reading the manifest is not subject to CLI output formatting, so it cannot
+            # drift when `bun run`'s help text changes.
+            if ! (cd "$dir" && bun -e 'const s = require("./package.json").scripts || {}; process.exit(s.build ? 0 : 1)'); then
+              echo "⏭️ Skipping $name (no build script)"
+              skipped=$((skipped + 1))
+              continue
+            fi
+
+            echo "📦 Building $name"
+            # Subshell: the `cd` cannot leak into the next iteration, so there is no
+            # `cd ../..` to get wrong. `set -e` in the parent still fails the step if
+            # the subshell exits non-zero.
+            (cd "$dir" && bun run build)
+            built=$((built + 1))
           done
+
+          echo "Built $built package(s), skipped $skipped."
+
+          # A loop that silently builds nothing is the failure mode this guards against:
+          # a glob that stops matching, a `packages/` layout change, an install that did
+          # not link the workspaces. Without this the step would exit 0 having done
+          # nothing at all.
+          if [[ "$built" -eq 0 ]]; then
+            echo "No packages were built. Expected at least one."
+            exit 1
+          fi
+
+      # ADDED. The job is named `lint-and-build` but never linted: three of the four
+      # packages define a `lint` script (`doppler-router`, `doppler-v3-sdk` and
+      # `doppler-v3-indexer`; `doppler-v4-sdk` does not) and no workflow has ever
+      # invoked one. For `doppler-router` and `doppler-v3-sdk` the script is
+      # `tsc --noEmit`, so this is also the only type check in CI for those packages.
+      #
+      # Same capability-check shape as the build loop, for the same reason: a package
+      # without the script is skipped with a visible reason rather than failing the step.
+      #
+      # `continue-on-error` is deliberately NOT set. A lint step that cannot fail the
+      # build is decoration. Expect the first run to surface pre-existing findings —
+      # that is information, not a reason to make the gate advisory.
+      - name: Lint packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          linted=0
+
+          for dir in packages/*/; do
+            dir="${dir%/}"
+            name="$(basename "$dir")"
+
+            [[ -f "$dir/package.json" ]] || continue
+
+            # Same manifest read as the build step — see the long note there for why a
+            # `bun run --silent | grep` capability check does not work.
+            if ! (cd "$dir" && bun -e 'const s = require("./package.json").scripts || {}; process.exit(s.lint ? 0 : 1)'); then
+              echo "⏭️ Skipping $name (no lint script)"
+              continue
+            fi
+
+            echo "🔍 Linting $name"
+            (cd "$dir" && bun run lint)
+            linted=$((linted + 1))
+          done
+
+          echo "Linted $linted package(s)."
+
+      # ADDED. `doppler-router`, `doppler-v3-sdk` and `doppler-v4-sdk` each define
+      # `test: vitest`, and none has ever run in CI. These packages construct and encode
+      # blockchain transactions; untested build-only verification is thin cover for that.
+      #
+      # `vitest` with no subcommand watches when it detects a TTY and runs once
+      # otherwise, so it terminates on a runner — but relying on TTY detection to decide
+      # whether CI hangs is not something to leave implicit. `CI=true` is set explicitly
+      # (Actions already sets it; stating it means this step behaves the same if the
+      # snippet is reused elsewhere) and `--run` is passed to force a single pass.
+      - name: Test packages
+        shell: bash
+        env:
+          CI: 'true'
+        run: |
+          set -euo pipefail
+
+          tested=0
+
+          for dir in packages/*/; do
+            dir="${dir%/}"
+            name="$(basename "$dir")"
+
+            [[ -f "$dir/package.json" ]] || continue
+
+            # Same manifest read as the build step — see the long note there for why a
+            # `bun run --silent | grep` capability check does not work.
+            if ! (cd "$dir" && bun -e 'const s = require("./package.json").scripts || {}; process.exit(s.test ? 0 : 1)'); then
+              echo "⏭️ Skipping $name (no test script)"
+              continue
+            fi
+
+            echo "🧪 Testing $name"
+            (cd "$dir" && bun run test --run)
+            tested=$((tested + 1))
+          done
+
+          echo "Tested $tested package(s)."
+
+      # ADDED. `bun install --frozen-lockfile` should make this impossible, and the
+      # build steps above should not be writing into the tree either. This asserts both
+      # rather than assuming them: `--exit-code` covers unstaged changes, `--cached`
+      # covers staged ones. If a build script starts generating a tracked file, or the
+      # lockfile moves despite the flag, this fails loudly instead of passing quietly.
+      #
+      # `dist`, `node_modules` and `packages/*/generated` are gitignored, so ordinary
+      # build output does not trip this.
+      - name: Require clean working directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git diff --exit-code; then
+            echo "Tracked files were modified during the build."
+            exit 1
+          fi
+          if ! git diff --cached --exit-code; then
+            echo "Changes were staged during the build."
+            exit 1
+          fi
